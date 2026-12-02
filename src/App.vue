@@ -489,6 +489,13 @@
                     chars.value[i] = null
             }
 
+            for (const rowRules of Object.values(rules.value)){
+                for (const rule of rowRules){
+                    if (rule?.char === r_char)
+                        rule.char = empty_char
+                }
+            }
+
             delete rules.value[r_char]
             _temp.delete(r_char)
         }
@@ -501,7 +508,8 @@
         
         addChar()
 
-        
+        if (to_remove.some(char => char !== empty_char))
+            syncTextFromRules()
     }
 
     function startAlphabetRowDrag(event, char) {
