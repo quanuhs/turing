@@ -347,9 +347,23 @@
 
     async function saveHistory(){
         const version = ++history_save_version
+        const savedRules = serializeRules()
+
+        if (stage_amount.value === 1
+            && Object.keys(rules.value).length === 1
+            && Array.isArray(rules.value[empty_char])
+            && rules.value[empty_char].length === 1
+            && rules.value[empty_char][0] === null
+            && table_description.value === ""
+            && text_comments.value === ""
+            && text_rules.value === "") {
+            window.history.replaceState(null, "", getBasePath())
+            return
+        }
+
         const savedState = {
             version: 3,
-            rules: serializeRules(),
+            rules: savedRules,
             description: table_description.value,
             comments: text_comments.value,
             text: text_rules.value
@@ -776,6 +790,7 @@
         table_description.value = ""
         text_comments.value = ""
         syncTextFromRules()
+        saveHistory()
     }
 
 
