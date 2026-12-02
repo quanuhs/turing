@@ -90,6 +90,8 @@
     var show_settings = ref(false)
 
     var alphabet_input = ref("")
+    const dragged_alphabet_row = ref(null)
+    const drag_target_row = ref(null)
     var text_rules = ref("")
     var text_rules_error = ref("")
     var text_comments = ref("")
@@ -502,17 +504,25 @@
         
     }
 
-    function moveAlphabetRow(char, direction) {
-        const index = alphabet_order.value.indexOf(char)
-        const destination = index + direction
+    function startAlphabetRowDrag(event, char) {
+        if (char === empty_char)
+            return
 
-        if (index <= 0 || destination <= 0 || destination >= alphabet_order.value.length)
+        dragged_alphabet_row.value = char
+        event.dataTransfer.effectAllowed = "move"
+        event.dataTransfer.setData("text/plain", char)
+    }
+
+    function dropAlphabetRow(targetChar) {
+        const draggedChar = dragged_alphabet_row.value
+        const fromIndex = alphabet_order.value.indexOf(draggedChar)
+        const targetIndex = alphabet_order.value.indexOf(targetChar)
+        if (fromIndex <= 0 || targetIndex <= 0 || fromIndex === targetIndex)
             return
 
         const reordered = [...alphabet_order.value]
-        const movedChar = reordered[index]
-        reordered[index] = reordered[destination]
-        reordered[destination] = movedChar
+        reordered.splice(fromIndex, 1)
+        reordered.splice(targetIndex, 0, draggedChar)
         alphabet_order.value = reordered
         alphabet.value = reordered.join("")
         alphabet_input.value = reordered.filter(symbol => symbol !== empty_char).join("")
@@ -1016,25 +1026,22 @@
                 </tr>
             </thead>
             <tbody>
-                <tr v-for="char in alphabet_order" :key="char">
+                <tr
+                    v-for="char in alphabet_order"
+                    :key="char"
+                    :draggable="char !== empty_char"
+                    :class="{
+                        'draggable-alphabet-row': char !== empty_char,
+                        'dragging-alphabet-row': dragged_alphabet_row === char,
+                        'drag-target-alphabet-row': drag_target_row === char
+                    }"
+                    @dragstart="startAlphabetRowDrag($event, char)"
+                    @dragover.prevent="drag_target_row = char === empty_char ? null : char"
+                    @drop.prevent="dropAlphabetRow(char)"
+                    @dragend="dragged_alphabet_row = null; drag_target_row = null"
+                >
                     <th>
                         {{symbolToText(char)}}
-                        <div v-if="char !== empty_char" class="alphabet-row-controls">
-                            <button
-                                type="button"
-                                class="alphabet-row-move"
-                                :disabled="alphabet_order.indexOf(char) <= 1"
-                                :aria-label="`Поднять строку символа ${symbolToText(char)}`"
-                                @click="moveAlphabetRow(char, -1)"
-                            >↑</button>
-                            <button
-                                type="button"
-                                class="alphabet-row-move"
-                                :disabled="alphabet_order.indexOf(char) === alphabet_order.length - 1"
-                                :aria-label="`Опустить строку символа ${symbolToText(char)}`"
-                                @click="moveAlphabetRow(char, 1)"
-                            >↓</button>
-                        </div>
                         <button
                             v-if="char !== empty_char"
                             type="button"
@@ -1245,26 +1252,20 @@
         cursor: pointer;
     }
 
-    .alphabet-row-controls{
-        display: flex;
-        justify-content: center;
-        gap: 2px;
-        margin-top: 3px;
+    .draggable-alphabet-row{
+        cursor: grab;
     }
 
-    .alphabet-row-move{
-        width: 20px;
-        min-width: 20px;
-        height: 20px;
-        padding: 0;
-        border: 1px solid var(--color-border);
-        font-size: 13px;
-        line-height: 1;
-    }
-
-    .alphabet-row-move:disabled{
-        cursor: not-allowed;
+    .dragging-alphabet-row{
         opacity: 0.45;
+    }
+
+    .drag-target-alphabet-row > th{
+        box-shadow: inset 0 2px orange;
+    }
+
+    .draggable-alphabet-row:active{
+        cursor: grabbing;
     }
 
     a{
