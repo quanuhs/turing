@@ -61,6 +61,7 @@
     
 
     const empty_char = " "
+    const alphabet_order = ref([empty_char])
     
     var length = ref(0);
     var input_length = ref(length.value);
@@ -321,6 +322,7 @@
             rules.value[char] = rowRules
 
         stage_amount.value = stageCount
+        alphabet_order.value = parsedRows.map(row => row.char)
         alphabet.value = parsedRows.map(row => row.char).join("")
         alphabet_input.value = parsedRows
             .map(row => row.char)
@@ -331,12 +333,17 @@
 
 
     function serializeRules() {
+        const orderedChars = alphabet_order.value
+            .filter(char => rules.value[char] !== undefined)
+        const unorderedChars = Object.keys(rules.value)
+            .filter(char => !orderedChars.includes(char))
+
         return {
             stageCount: stage_amount.value,
-            rows: Object.entries(rules.value).map(([char, rowRules]) => ({
+            rows: [...orderedChars, ...unorderedChars].map(char => ({
                 char,
                 rules: Array.from({ length: stage_amount.value }, (_, stage) => {
-                    const rule = rowRules[stage]
+                    const rule = rules.value[char][stage]
                     return rule
                         ? { char: rule.char, move: rule.move, stage: rule.stage }
                         : null
@@ -485,6 +492,7 @@
         }
         
         alphabet.value = Array.from(_temp).join("")
+        alphabet_order.value = Array.from(_temp)
         alphabet_input.value = alphabet.value
         alphabet_input.value = alphabet_input.value.replace(empty_char, "")
 
@@ -492,6 +500,23 @@
         addChar()
 
         
+    }
+
+    function moveAlphabetRow(char, direction) {
+        const index = alphabet_order.value.indexOf(char)
+        const destination = index + direction
+
+        if (index <= 0 || destination <= 0 || destination >= alphabet_order.value.length)
+            return
+
+        const reordered = [...alphabet_order.value]
+        const movedChar = reordered[index]
+        reordered[index] = reordered[destination]
+        reordered[destination] = movedChar
+        alphabet_order.value = reordered
+        alphabet.value = reordered.join("")
+        alphabet_input.value = reordered.filter(symbol => symbol !== empty_char).join("")
+        saveHistory()
     }
 
 
@@ -617,8 +642,8 @@
     function syncTextFromRules() {
         const comments = extractTextComments(text_rules.value) || text_comments.value
         text_comments.value = comments
-        const generatedRules = Object.entries(rules.value)
-            .flatMap(([char, charRules]) => charRules.flatMap((rule, index) => {
+        const generatedRules = alphabet_order.value
+            .flatMap(char => (rules.value[char] ?? []).flatMap((rule, index) => {
                 if (!rule)
                     return []
 
@@ -722,7 +747,7 @@
         alphabet.value = orderedSymbols.join("")
         alphabet_input.value = orderedSymbols.filter(char => char !== empty_char).join("")
         stage_amount.value = maxStage
-
+        alphabet_order.value = orderedSymbols
         for (const char of Object.keys(rules.value))
             delete rules.value[char]
 
@@ -779,6 +804,7 @@
         current_index.value = pointer_index.value
         current_stage.value = 0
         alphabet.value = empty_char
+        alphabet_order.value = [empty_char]
         alphabet_input.value = ""
         stage_amount.value = 1
 
@@ -990,9 +1016,25 @@
                 </tr>
             </thead>
             <tbody>
-                <tr v-for="(value, char) in rules" :key="char">
+                <tr v-for="char in alphabet_order" :key="char">
                     <th>
                         {{symbolToText(char)}}
+                        <div v-if="char !== empty_char" class="alphabet-row-controls">
+                            <button
+                                type="button"
+                                class="alphabet-row-move"
+                                :disabled="alphabet_order.indexOf(char) <= 1"
+                                :aria-label="`Поднять строку символа ${symbolToText(char)}`"
+                                @click="moveAlphabetRow(char, -1)"
+                            >↑</button>
+                            <button
+                                type="button"
+                                class="alphabet-row-move"
+                                :disabled="alphabet_order.indexOf(char) === alphabet_order.length - 1"
+                                :aria-label="`Опустить строку символа ${symbolToText(char)}`"
+                                @click="moveAlphabetRow(char, 1)"
+                            >↓</button>
+                        </div>
                         <button
                             v-if="char !== empty_char"
                             type="button"
@@ -1002,7 +1044,7 @@
                         >×</button>
                     </th>
                     <td
-                        v-for="(rule, stage) in value"
+                        v-for="(rule, stage) in rules[char]"
                         :key="stage"
                         :class="{'selected-rule': isSelectedRule(char, stage)}"
                     >
@@ -1201,6 +1243,28 @@
         font-size: 18px;
         line-height: 1;
         cursor: pointer;
+    }
+
+    .alphabet-row-controls{
+        display: flex;
+        justify-content: center;
+        gap: 2px;
+        margin-top: 3px;
+    }
+
+    .alphabet-row-move{
+        width: 20px;
+        min-width: 20px;
+        height: 20px;
+        padding: 0;
+        border: 1px solid var(--color-border);
+        font-size: 13px;
+        line-height: 1;
+    }
+
+    .alphabet-row-move:disabled{
+        cursor: not-allowed;
+        opacity: 0.45;
     }
 
     a{
