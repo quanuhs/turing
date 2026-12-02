@@ -240,13 +240,17 @@
     })
 
 
-    function loadHistory(code){
+    function loadHistory(savedRules){
+        if (typeof savedRules !== "string") {
+            loadStructuredHistory(savedRules)
+            return
+        }
 
         const find_chars = /(.)\((.*?)\)/g
         const find_rules = /(~(?![<>!])|(.)(<|>|!)(\d+|-))/g
 
 
-        const rows = Array.from(code.matchAll(find_chars), match => ({
+        const rows = Array.from(savedRules.matchAll(find_chars), match => ({
             char: match[1],
             rules: Array.from(match[2].matchAll(find_rules))
         }))
@@ -279,24 +283,72 @@
         
     }
 
+    function loadStructuredHistory(savedRules) {
+        const { stageCount, rows } = savedRules ?? {}
+        if (!Number.isSafeInteger(stageCount) || stageCount < 1 || !Array.isArray(rows))
+            throw new Error("Сохранённые состояния имеют неверный формат.")
+
+        const parsedRows = rows.map(({ char, rules: savedRowRules }) => {
+            if (typeof char !== "string" || Array.from(char).length !== 1
+                || !Array.isArray(savedRowRules) || savedRowRules.length !== stageCount) {
+                throw new Error("Сохранённая строка правил имеет неверный формат.")
+            }
+
+            const parsedRules = savedRowRules.map(rule => {
+                if (rule === null)
+                    return null
+
+                if (typeof rule?.char !== "string" || Array.from(rule.char).length !== 1
+                    || ![-1, 0, 1].includes(rule.move)
+                    || !Number.isSafeInteger(rule.stage)
+                    || rule.stage < -1 || rule.stage >= stageCount) {
+                    throw new Error("Сохранённый переход имеет неверный формат.")
+                }
+
+                return reactive(new RuleClass(rule.char, rule.move, rule.stage))
+            })
+
+            return { char, rules: parsedRules }
+        })
+
+        if (!parsedRows.some(row => row.char === empty_char))
+            parsedRows.unshift({ char: empty_char, rules: Array(stageCount).fill(null) })
+
+        for (const char of Object.keys(rules.value))
+            delete rules.value[char]
+
+        for (const { char, rules: rowRules } of parsedRows)
+            rules.value[char] = rowRules
+
+        stage_amount.value = stageCount
+        alphabet.value = parsedRows.map(row => row.char).join("")
+        alphabet_input.value = parsedRows
+            .map(row => row.char)
+            .filter(char => char !== empty_char)
+            .join("")
+    }
+
 
 
     function serializeRules() {
-        let text = ``
-        for (let char in rules.value){
-            text+=`${char}(`
-            for (let rule in rules.value[char]){
-                    text += rules.value[char][rule] ? rules.value[char][rule].toString() : "~"
-            }
-            text += ")"
+        return {
+            stageCount: stage_amount.value,
+            rows: Object.entries(rules.value).map(([char, rowRules]) => ({
+                char,
+                rules: Array.from({ length: stage_amount.value }, (_, stage) => {
+                    const rule = rowRules[stage]
+                    return rule
+                        ? { char: rule.char, move: rule.move, stage: rule.stage }
+                        : null
+                })
+            }))
         }
-        return text
     }
 
     async function saveHistory(){
         const version = ++history_save_version
         const savedState = {
-            version: 2,
+            version: 3,
             rules: serializeRules(),
             description: table_description.value,
             comments: text_comments.value
@@ -332,17 +384,19 @@
 
 
     async function addStage(){
-
-
+        const newStage = stage_amount.value
         stage_amount.value += 1
         
         for (let char in rules.value){
-            setupRule(char, stage_amount.value)
+            setupRule(char, newStage)
         }
         
     }
 
     async function removeStage(stage){
+        if (stage_amount.value <= 1 || stage < 0 || stage >= stage_amount.value)
+            return
+
         if (ask_before_delete.value)
             if (!confirm(`Вы точно хотите удалить состояние Q${stage+1}?`))
                 return
@@ -362,7 +416,10 @@
         }
 
         stage_amount.value -= 1
-        console.log(rules.value)
+        if (current_stage.value > stage)
+            current_stage.value -= 1
+        else if (current_stage.value === stage)
+            current_stage.value = 0
     }
 
 
@@ -385,7 +442,7 @@
     })
 
     function setupRule(char, stage) {
-        rules.value[char].push(null)
+        rules.value[char][stage] = null
         
     }
 
