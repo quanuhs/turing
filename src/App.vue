@@ -76,6 +76,7 @@
     
     
     var step_number = 0
+    const step_history = ref([])
     var current_stage = ref(0)
     const line = ref(null)
 
@@ -233,7 +234,8 @@
                 }
             })
 
-
+        await nextTick()
+        line.value?.scrollToCurrent(false)
         
     })
 
@@ -324,6 +326,7 @@
         current_index.value = pointer_index.value
         current_stage.value = 0
         auto_step.value = false
+        step_history.value = []
     
     }
 
@@ -695,6 +698,7 @@
 
         auto_step.value = false
         step_number = 0
+        step_history.value = []
         chars.value = Array.from({ length: length.value }, () => null)
         remember_chars = JSON.parse(JSON.stringify(chars.value))
         pointer_index.value = Math.floor(length.value / 2)
@@ -759,6 +763,13 @@
 
         if (!rule)
             return 2
+
+        step_history.value.push({
+            chars: [...chars.value],
+            index: current_index.value,
+            stage: current_stage.value,
+            step_number
+        })
         
         chars.value[current_index.value] = rule.char
         current_index.value += rule.move
@@ -772,6 +783,18 @@
         
         return chars.value
 
+    }
+
+    function stepBack() {
+        const previous = step_history.value.pop()
+        if (!previous)
+            return
+
+        auto_step.value = false
+        chars.value = previous.chars
+        current_index.value = previous.index
+        current_stage.value = previous.stage
+        step_number = previous.step_number
     }
 
     
@@ -798,6 +821,7 @@
 
                 
                 <button :disabled="current_stage < 0" @click="step()">Шаг</button>
+                <button type="button" :disabled="step_history.length === 0" @click="stepBack()">Шаг назад</button>
                 <button v-if="auto_step" :disabled="current_stage < 0" @click="auto_step = false;">Остановить шаг</button>
                 <button v-else :disabled="current_stage < 0" @click="auto_step = true; makeStep();">Автоматический шаг</button>
             </div>
