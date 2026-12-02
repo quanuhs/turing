@@ -215,17 +215,17 @@
             table_description.value = typeof savedState.description === "string" ? savedState.description : ""
             text_comments.value = typeof savedState.comments === "string" ? savedState.comments : ""
             loadHistory(savedState.rules)
+            if (typeof savedState.text === "string")
+                text_rules.value = savedState.text
+            else
+                syncTextFromRules()
         }
         else{
             saveAlphabet()
             addStage()
+            syncTextFromRules()
         }
 
-        syncTextFromRules()
-        
-
-        
-        
         watch(current_index, async (newValue) => {
 
             if (follow_current.value){
@@ -351,7 +351,8 @@
             version: 3,
             rules: serializeRules(),
             description: table_description.value,
-            comments: text_comments.value
+            comments: text_comments.value,
+            text: text_rules.value
         }
 
         try {
@@ -608,7 +609,7 @@
                     return []
 
                 const move = rule.move < 0 ? "L" : rule.move > 0 ? "R" : "S"
-                const nextStage = rule.stage < 0 ? "СТОП" : `Q${rule.stage + 1}`
+                const nextStage = rule.stage < 0 ? "Q0" : `Q${rule.stage + 1}`
                 return [`Q${index + 1} ${symbolToText(char)}: ${symbolToText(rule.char)} ${move} ${nextStage}`]
             }))
             .join("\n")
@@ -671,7 +672,9 @@
             const destinationMatch = normalizedDestination.match(/^Q(\d+)$/)
             const nextStage = ["СТОП", "STOP", "HALT", "-"].includes(normalizedDestination)
                 ? -1
-                : destinationMatch ? Number(destinationMatch[1]) : NaN
+                : destinationMatch
+                    ? Number(destinationMatch[1]) === 0 ? -1 : Number(destinationMatch[1])
+                    : NaN
             const normalizedMove = moveToken.toUpperCase()
 
             if (Array.from(readChar).length !== 1 || Array.from(writeChar).length !== 1
@@ -938,7 +941,7 @@
 
     <div v-if="rules_view === 'text'" class="text-rules" aria-labelledby="text-rules-heading">
         <h2 id="text-rules-heading">Правила текстом</h2>
-        <p>Один переход на строку: <code>Q1 _ Q2 b</code> (без движения) или добавьте направление, например <code>Q1 _ Q2 b R</code>. Можно сгруппировать переходы после заголовка <code>Q1:</code>. Направления: L — влево, S — без движения, R — вправо. Для пустого символа используйте _ или ␣; для остановки — СТОП. Текст после # — комментарий.</p>
+        <p>Один переход на строку: <code>Q1 _ Q2 b</code> (без движения) или добавьте направление, например <code>Q1 _ Q2 b R</code>. Можно сгруппировать переходы после заголовка <code>Q1:</code>. Направления: L — влево, S — без движения, R — вправо. Для пустого символа используйте _ или ␣; для остановки — Q0. Текст после # — комментарий.</p>
         <textarea v-model="text_rules" aria-label="Правила машины Тьюринга в текстовом виде" spellcheck="false"></textarea>
         <p v-if="text_rules_error" class="text-rules-error" role="alert">{{text_rules_error}}</p>
     </div>
