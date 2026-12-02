@@ -871,7 +871,7 @@
         <div class="head-menu">
                 <label>Длина ленты: {{length}}</label>
                 <button type="button" class="carret-position" @click="line.scrollToCurrent()">Позиция каретки: {{current_index}}</button>
-                <label>Текущее состояние: <span v-if="current_stage >= 0" style="color: orange">Q{{current_stage + 1}}</span><span v-else style="color: red">стоп</span></label>
+                <label>Текущее состояние: <span :style="current_stage < 0 ? 'color: red' : 'color: orange'">{{current_stage < 0 ? "Q0" : `Q${current_stage + 1}`}}</span></label>
                 <button @click="reset()" :style= "[current_stage < 0 ? 'color: red' : '']">Сбросить</button>
         </div>
     

@@ -10,7 +10,7 @@
             <option :value="0">⬇️</option>
         </select>
         <select class="select_state" aria-label="Следующее состояние" v-model="props.rule.stage">
-            <option :value="-1">⛔</option>
+            <option :value="-1">Q0</option>
             <option v-for="index in stages" :key="index" :value="index-1">Q{{index}}</option>
             
         </select>
