@@ -12,3 +12,10 @@
         background-size: 60px 60px;
         border-radius: 0 */
     }
+
+    @media (max-width: 600px) {
+        body {
+            width: 96%;
+            padding-top: 1%;
+        }
+    }

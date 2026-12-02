@@ -3,7 +3,7 @@
         <div v-for="(char, index) in chars" class="input_box">
             <label :class="{'current_label': current == index}" >{{index}}</label>
             <input class="input_char" autocapitalize="none" autocomplete="off" autocorrect="off" spellcheck="false" :pattern ="input_pattern" :class="{'current_input': current == index}"
-                
+                :aria-label="`Символ в ячейке ленты ${index}`"
                 maxlength=1
                 @keydown ="event => keyHandler(event, index)"
                 @input ="event => inputHandler(event, index)"

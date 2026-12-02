@@ -3,7 +3,7 @@
     import Rule from './components/Rule.vue'
     import CloseIcon from './components/icons/CloseIcon.vue'
     
-    import { ref, reactive, onMounted, computed, watch, defineProps, nextTick } from 'vue'
+    import { ref, reactive, onMounted, watch, defineProps, nextTick } from 'vue'
     
     class RuleClass {
         
@@ -69,7 +69,6 @@
     var remember_chars = []
     var alphabet = ref(empty_char);
     var pointer_index = ref(-1);
-    var last_rule = ref(null)
     var current_index = ref(pointer_index.value)
     var stage_amount = ref(0)
     var rules = ref({})
@@ -78,12 +77,6 @@
     
     var step_number = 0
     var current_stage = ref(0)
-    
-    var current_rule = computed(() => {
-        return get_rule(chars.value[current_index.value], current_stage.value)
-    })
-
-
     const line = ref(null)
 
 
@@ -92,13 +85,85 @@
     var follow_current = ref(true)
     var steps_speed = ref(1)
     var auto_step = ref(false)
+    var show_settings = ref(false)
 
     var alphabet_input = ref("")
+    var text_rules = ref("")
+    var text_rules_error = ref("")
+    var text_comments = ref("")
+    var table_description = ref("")
+    var rules_view = ref("table")
+    const rules_table = ref(null)
+    let history_save_version = 0
 
 
     const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-    
+    function getBasePath() {
+        const path = new URL(import.meta.env.BASE_URL, window.location.origin).pathname
+        return path.endsWith("/") ? path : `${path}/`
+    }
+
+    function getHistoryFromLocation() {
+        const pathname = window.location.pathname
+        const basePath = getBasePath()
+        return pathname.startsWith(basePath)
+            ? pathname.slice(basePath.length)
+            : pathname.replace(/^\/+/, "")
+    }
+
+    function decodeBase64Url(value) {
+        const base64 = value.replace(/-/g, "+").replace(/_/g, "/")
+        const paddedBase64 = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=")
+        const binary = atob(paddedBase64)
+        return Uint8Array.from(binary, char => char.charCodeAt(0))
+    }
+
+    function encodeBase64Url(bytes) {
+        const binary = Array.from(bytes, byte => String.fromCharCode(byte)).join("")
+        return btoa(binary)
+            .replace(/\+/g, "-")
+            .replace(/\//g, "_")
+            .replace(/=+$/, "")
+    }
+
+    async function transformBytes(bytes, Stream, format) {
+        const stream = new Blob([bytes]).stream().pipeThrough(new Stream(format))
+        return new Uint8Array(await new Response(stream).arrayBuffer())
+    }
+
+    async function decodeHistoryFromLocation() {
+        const history = getHistoryFromLocation()
+        if (!history)
+            return null
+
+        if (history.startsWith("~z")) {
+            const compressed = decodeBase64Url(history.slice(2))
+            const bytes = await transformBytes(compressed, DecompressionStream, "deflate")
+            return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+        }
+
+        if (history.startsWith("~j")) {
+            const bytes = decodeBase64Url(history.slice(2))
+            return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes))
+        }
+
+        return {
+            rules: new TextDecoder("utf-8", { fatal: true }).decode(decodeBase64Url(history)),
+            description: "",
+            comments: ""
+        }
+    }
+
+    async function encodeSavedState(state) {
+        const bytes = new TextEncoder().encode(JSON.stringify(state))
+        if (typeof CompressionStream === "undefined")
+            return `~j${encodeBase64Url(bytes)}`
+
+        const compressed = await transformBytes(bytes, CompressionStream, "deflate")
+        return `~z${encodeBase64Url(compressed)}`
+    }
+
     watch(length, async (newLength, oldLength) => {
         var result = ref([])
         
@@ -132,23 +197,30 @@
         current_index.value = newValue
     })
 
-    onMounted( () => {
+    onMounted(async () => {
         length.value = 100
 
 
         
         // Загружаем данные из ссылки
-        let hist = window.location.pathname.substring(1)
-        let code = decodeURIComponent(escape(atob(hist)))
-        // let code = btoa(decodeURIComponent(escape(text)))
+        let savedState = null
+        try {
+            savedState = await decodeHistoryFromLocation()
+        } catch (error) {
+            console.error("Не удалось загрузить правила из ссылки.", error)
+        }
 
-        if (code.length > 0){
-            loadHistory(code)
+        if (savedState?.rules) {
+            table_description.value = typeof savedState.description === "string" ? savedState.description : ""
+            text_comments.value = typeof savedState.comments === "string" ? savedState.comments : ""
+            loadHistory(savedState.rules)
         }
         else{
             saveAlphabet()
             addStage()
         }
+
+        syncTextFromRules()
         
 
         
@@ -166,57 +238,81 @@
     })
 
 
-    async function loadHistory(code){
+    function loadHistory(code){
 
         const find_chars = /(.)\((.*?)\)/g
-        const find_rules = /(.)(<|>|!)(\d+|-)/g
+        const find_rules = /(~(?![<>!])|(.)(<|>|!)(\d+|-))/g
 
 
-        let matches_chars = Array.from(code.matchAll(find_chars))
-        let first_time = true
-        for (let match of matches_chars){
-            let char = match[1]
-            let text = match[2]
+        const rows = Array.from(code.matchAll(find_chars), match => ({
+            char: match[1],
+            rules: Array.from(match[2].matchAll(find_rules))
+        }))
 
-            alphabet_input.value += char
-            saveAlphabet()
-            
-            let matches_rules = Array.from(text.matchAll(find_rules))
+        if (rows.length === 0)
+            return
 
-            let i = 0
-            for (let matched_rule of matches_rules){
-                if (first_time)
-                    addStage()
-                
-                let rule_char = matched_rule[1]
-                let rule_move = matched_rule[2]
-                let rule_stage = matched_rule[3]
+        alphabet_input.value = rows.map(row => row.char).join("")
+        saveAlphabet()
 
+        const maxStages = Math.max(1, ...rows.map(row => row.rules.length))
+        while (stage_amount.value < maxStages)
+            addStage()
+
+        for (const { char, rules: savedRules } of rows) {
+            for (let i = 0; i < savedRules.length; i++) {
+                const matched_rule = savedRules[i]
+                if (matched_rule[1] === "~") {
+                    continue
+                }
+
+                let rule_char = matched_rule[2]
+                let rule_move = matched_rule[3]
+                let rule_stage = matched_rule[4]
+
+                rules.value[char][i] = reactive(new RuleClass(empty_char, 0, -1))
                 rules.value[char][i].load(rule_char, rule_move, rule_stage)
-                i += 1
-                
             }
-            first_time = false
         }
         
     }
 
 
 
-    async function saveHistory(){
+    function serializeRules() {
         let text = ``
         for (let char in rules.value){
             text+=`${char}(`
             for (let rule in rules.value[char]){
-                    text += `${rules.value[char][rule].toString()}`
+                    text += rules.value[char][rule] ? rules.value[char][rule].toString() : "~"
             }
             text += ")"
         }
-
-        text = btoa(unescape(encodeURIComponent(text)))
-        // text = unescape(encodeURIComponent(text))
-        window.history.replaceState(null, "test", text)
+        return text
     }
+
+    async function saveHistory(){
+        const version = ++history_save_version
+        const savedState = {
+            version: 2,
+            rules: serializeRules(),
+            description: table_description.value,
+            comments: text_comments.value
+        }
+
+        try {
+            const path = `${getBasePath()}${await encodeSavedState(savedState)}`
+            if (version === history_save_version)
+                window.history.replaceState(null, "", path)
+        } catch (error) {
+            console.error("Не удалось сохранить данные в ссылке.", error)
+        }
+    }
+
+    watch([table_description, text_rules], () => {
+        text_comments.value = extractTextComments(text_rules.value)
+        saveHistory()
+    })
 
     async function reset(){
 
@@ -250,11 +346,14 @@
         
         for (let rule in rules.value){
             for (let _stage in rules.value[rule]){
-                if (rules.value[rule][_stage].stage > stage)
-                    rules.value[rule][_stage].stage -= 1
-                else
-                    if (rules.value[rule][_stage].stage == stage)
-                        rules.value[rule][_stage].stage = -1
+                const currentRule = rules.value[rule][_stage]
+                if (!currentRule)
+                    continue
+
+                if (currentRule.stage > stage)
+                    currentRule.stage -= 1
+                else if (currentRule.stage == stage)
+                    currentRule.stage = -1
             }
             rules.value[rule].splice(stage, 1);
         }
@@ -283,8 +382,7 @@
     })
 
     function setupRule(char, stage) {
-        
-        rules.value[char].push(reactive(new RuleClass(empty_char, 0, -1)))
+        rules.value[char].push(null)
         
     }
 
@@ -323,10 +421,14 @@
 
 
     async function makeStep(){
-        if (auto_step.value == false)
+        if (auto_step.value == false || current_stage.value < 0)
             return
         
         step()
+        if (current_stage.value < 0) {
+            auto_step.value = false
+            return
+        }
         setTimeout(makeStep, 1000/steps_speed.value)
     }
 
@@ -346,7 +448,7 @@
                 return
             }
         
-        alert("Укажите положительное число " + _text)
+        alert("Укажите целый индекс в диапазоне от 0 до " + (length.value - 1) + ".")
     }
 
     async function setAlphabet(){
@@ -362,7 +464,7 @@
     }
 
     async function setLength(){
-        let _text = `Укажите число - желаемая дина ленты`
+        let _text = `Укажите желаемую длину ленты`
         let new_length = prompt(`${_text}`)
         
         if (new_length == null){
@@ -376,18 +478,252 @@
                 return
             }
         
-        alert("Укажите положительное число! ")
+        alert("Укажите положительное число.")
+    }
+
+    function addAlphabetCharacter(event) {
+        if (event?.isComposing)
+            return
+
+        const input = event?.target
+        const char = input?.value ?? ""
+        if (!char)
+            return
+
+        if (Array.from(char).length !== 1 || char.trim() === "") {
+            input.value = ""
+            alert("Введите один непустой символ.")
+            return
+        }
+
+        if (alphabet.value.includes(char)) {
+            input.value = ""
+            alert("Этот символ уже есть в алфавите.")
+            return
+        }
+
+        alphabet_input.value += char
+        saveAlphabet()
+        input.value = ""
+    }
+
+    function removeAlphabetCharacter(char) {
+        alphabet_input.value = Array.from(alphabet_input.value)
+            .filter(symbol => symbol !== char)
+            .join("")
+        saveAlphabet()
+    }
+
+    function scrollRulesTable(direction) {
+        if (!rules_table.value)
+            return
+
+        const symbolColumn = rules_table.value.querySelector("thead th:first-child")
+        const symbolColumnWidth = symbolColumn?.getBoundingClientRect().width ?? 0
+        rules_table.value.scrollBy({
+            left: direction * Math.max(1, rules_table.value.clientWidth - symbolColumnWidth),
+            behavior: "smooth"
+        })
+    }
+
+    function symbolToText(char) {
+        return char === empty_char ? "_" : char
+    }
+
+    function extractTextComments(text) {
+        return text.split(/\r?\n/)
+            .flatMap(line => {
+                const commentIndex = line.indexOf("#")
+                return commentIndex < 0 ? [] : [line.slice(commentIndex).trimEnd()]
+            })
+            .join("\n")
+    }
+
+    function syncTextFromRules() {
+        const comments = extractTextComments(text_rules.value) || text_comments.value
+        text_comments.value = comments
+        const generatedRules = Object.entries(rules.value)
+            .flatMap(([char, charRules]) => charRules.flatMap((rule, index) => {
+                if (!rule)
+                    return []
+
+                const move = rule.move < 0 ? "L" : rule.move > 0 ? "R" : "S"
+                const nextStage = rule.stage < 0 ? "СТОП" : `Q${rule.stage + 1}`
+                return [`Q${index + 1} ${symbolToText(char)}: ${symbolToText(rule.char)} ${move} ${nextStage}`]
+            }))
+            .join("\n")
+        text_rules.value = [generatedRules, comments].filter(Boolean).join("\n")
+        text_rules_error.value = ""
+    }
+
+    function convertTextToTable() {
+        const transitions = []
+        const symbols = new Set([empty_char, ...alphabet.value])
+        const stateTransitions = new Set()
+        let currentStage = null
+        let maxStage = 1
+
+        for (const [index, rawLine] of text_rules.value.split(/\r?\n/).entries()) {
+            let line = rawLine.split("#", 1)[0].trim()
+            if (!line)
+                continue
+
+            const stateMatch = line.match(/^Q(\d+)(?:\s*:\s*|\s+|$)(.*)$/i)
+            if (stateMatch) {
+                currentStage = Number(stateMatch[1])
+                line = stateMatch[2].trim()
+                if (!Number.isSafeInteger(currentStage) || currentStage < 1) {
+                    text_rules_error.value = `Строка ${index + 1}: укажите положительный номер состояния.`
+                    return
+                }
+                maxStage = Math.max(maxStage, currentStage)
+                if (!line)
+                    continue
+            }
+
+            if (currentStage === null) {
+                text_rules_error.value = `Строка ${index + 1}: укажите состояние, например «Q1:».`
+                return
+            }
+
+            const legacyMatch = line.match(/^(\S+)\s*:\s*(\S+)\s+([LSR])\s+(Q\d+|СТОП|STOP|-)$/i)
+            const tokens = line.split(/\s+/)
+            let readToken
+            let writeToken
+            let moveToken = "S"
+            let destination
+
+            if (legacyMatch) {
+                [, readToken, writeToken, moveToken, destination] = legacyMatch
+            } else if (tokens.length === 3 || tokens.length === 4) {
+                [readToken, destination, writeToken] = tokens
+                if (tokens.length === 4)
+                    moveToken = tokens[3]
+            } else {
+                text_rules_error.value = `Строка ${index + 1}: ожидается «Q1 _ Q2 b»; движение L, R или S можно добавить в конце.`
+                return
+            }
+
+            const sourceStage = currentStage
+            const readChar = readToken === "_" || readToken === "␣" ? empty_char : readToken
+            const writeChar = writeToken === "_" || writeToken === "␣" ? empty_char : writeToken
+            const normalizedDestination = destination.toUpperCase()
+            const destinationMatch = normalizedDestination.match(/^Q(\d+)$/)
+            const nextStage = ["СТОП", "STOP", "HALT", "-"].includes(normalizedDestination)
+                ? -1
+                : destinationMatch ? Number(destinationMatch[1]) : NaN
+            const normalizedMove = moveToken.toUpperCase()
+
+            if (Array.from(readChar).length !== 1 || Array.from(writeChar).length !== 1
+                || !Number.isSafeInteger(nextStage) || (nextStage !== -1 && nextStage < 1)
+                || !["L", "R", "S"].includes(normalizedMove)) {
+                text_rules_error.value = `Строка ${index + 1}: укажите символы по одному знаку, состояние назначения и движение L, R или S.`
+                return
+            }
+
+            const transitionKey = `${sourceStage}:${readChar}`
+            if (stateTransitions.has(transitionKey)) {
+                text_rules_error.value = `Строка ${index + 1}: для символа ${symbolToText(readChar)} уже задано правило состояния Q${sourceStage}.`
+                return
+            }
+
+            stateTransitions.add(transitionKey)
+            symbols.add(readChar)
+            symbols.add(writeChar)
+            maxStage = Math.max(maxStage, sourceStage, nextStage)
+            transitions.push({
+                sourceStage,
+                readChar,
+                writeChar,
+                move: normalizedMove === "L" ? -1 : normalizedMove === "R" ? 1 : 0,
+                nextStage: nextStage - 1
+            })
+        }
+
+        text_comments.value = extractTextComments(text_rules.value)
+        const orderedSymbols = Array.from(symbols)
+        alphabet.value = orderedSymbols.join("")
+        alphabet_input.value = orderedSymbols.filter(char => char !== empty_char).join("")
+        stage_amount.value = maxStage
+
+        for (const char of Object.keys(rules.value))
+            delete rules.value[char]
+
+        for (const char of orderedSymbols) {
+            rules.value[char] = Array.from({ length: maxStage }, () => null)
+        }
+
+        for (const transition of transitions) {
+            rules.value[transition.readChar][transition.sourceStage - 1] = reactive(new RuleClass(
+                transition.writeChar,
+                transition.move,
+                transition.nextStage
+            ))
+        }
+
+        text_rules_error.value = ""
+        return true
+    }
+
+    function showTextRules() {
+        if (rules_view.value === "text")
+            return
+
+        syncTextFromRules()
+        rules_view.value = "text"
+    }
+
+    function showRuleTable() {
+        if (rules_view.value === "table")
+            return
+
+        if (convertTextToTable())
+            rules_view.value = "table"
+    }
+
+    function activateRule(char, stage) {
+        rules.value[char][stage] = reactive(new RuleClass(empty_char, 0, -1))
+    }
+
+    function clearRule(char, stage) {
+        rules.value[char][stage] = null
+    }
+
+    function clearEverything() {
+        if (!window.confirm("Вы точно хотите очистить всё?"))
+            return
+
+        auto_step.value = false
+        step_number = 0
+        chars.value = Array.from({ length: length.value }, () => null)
+        remember_chars = JSON.parse(JSON.stringify(chars.value))
+        pointer_index.value = Math.floor(length.value / 2)
+        current_index.value = pointer_index.value
+        current_stage.value = 0
+        alphabet.value = empty_char
+        alphabet_input.value = ""
+        stage_amount.value = 1
+
+        for (const char of Object.keys(rules.value))
+            delete rules.value[char]
+
+        rules.value[empty_char] = [null]
+        text_rules.value = ""
+        table_description.value = ""
+        text_comments.value = ""
+        syncTextFromRules()
     }
 
 
 
 
-    function get_rule(char, stage) {
-        if (stage < 0)
-            return null
-        
-        return get_char_rules(char)[stage]
-        
+    function isSelectedRule(char, stage) {
+        if (current_stage.value < 0 || current_stage.value !== stage)
+            return false
+
+        const currentChar = chars.value[current_index.value]
+        const currentRuleChar = currentChar == null || currentChar === "" ? empty_char : currentChar
+        return char === currentRuleChar
     }
 
     function get_char_rules(char) {
@@ -421,8 +757,7 @@
         
         let rule = char_rules[current_stage.value]
 
-    
-        if (rule === undefined)
+        if (!rule)
             return 2
         
         chars.value[current_index.value] = rule.char
@@ -452,91 +787,161 @@
         <!-- Начало меню управления -->
         <div class="head-menu">
                 <label>Длина ленты: {{length}}</label>
-                <label>Позиция каретки: {{current_index}}</label>
+                <button type="button" class="carret-position" @click="line.scrollToCurrent()">Позиция каретки: {{current_index}}</button>
                 <label>Текущее состояние: <span v-if="current_stage >= 0" style="color: orange">Q{{current_stage + 1}}</span><span v-else style="color: red">стоп</span></label>
-
-                <div class="checkline">
-                    <label for="ask_remove">Подтверждение удаления</label>
-                    <input type="checkbox" id="ask_remove" v-model="ask_before_delete">
-                </div>
-
-            <div class="checkline">
-                <label for="follow_current">Следить за кареткой</label>
-                <input type="checkbox" id="follow_current" v-model="follow_current">
-            </div>
-                
-            
-            
+                <button @click="reset()" :style= "[current_stage < 0 ? 'color: red' : '']">Сбросить</button>
         </div>
     
-         
-
         <div class="">
 
-            <div v-if="current_stage >= 0" class="button-group">
+            <div class="button-group">
 
                 
-                <button @click="step()">Шаг</button>
-                <button v-if="auto_step" @click="auto_step = false;">Остановить шаг</button>
-                <button v-else @click="auto_step = true; makeStep();">Автоматический шаг</button>
+                <button :disabled="current_stage < 0" @click="step()">Шаг</button>
+                <button v-if="auto_step" :disabled="current_stage < 0" @click="auto_step = false;">Остановить шаг</button>
+                <button v-else :disabled="current_stage < 0" @click="auto_step = true; makeStep();">Автоматический шаг</button>
+            </div>
 
-                <div class="slider">
-                    <label>Шагов в секунду</label>
-                    <div class="oneline">
-                        <input type="range" min="1" max="20" step="1" v-model="steps_speed">
-                        <label>{{steps_speed}}</label>
+            <button
+                type="button"
+                class="settings-toggle"
+                :aria-expanded="show_settings"
+                @click="show_settings = !show_settings"
+            >{{ show_settings ? "Скрыть настройки" : "Показать настройки" }}</button>
+
+            <section v-if="show_settings" class="settings-panel" aria-label="Настройки приложения">
+                <div class="settings-options">
+                    <div class="checkline">
+                        <label for="ask_remove">Подтверждать удаление состояния</label>
+                        <input type="checkbox" id="ask_remove" v-model="ask_before_delete">
+                    </div>
+                    <div class="checkline">
+                        <label for="follow_current">Следить за кареткой</label>
+                        <input type="checkbox" id="follow_current" v-model="follow_current">
+                    </div>
+                    <div class="slider">
+                        <label for="steps_speed">Скорость автоматического шага</label>
+                        <div class="oneline">
+                            <input id="steps_speed" type="range" min="1" max="20" step="1" v-model="steps_speed">
+                            <label>{{steps_speed}} шаг/с</label>
+                        </div>
                     </div>
                 </div>
-            </div>
-
-            
-            
-            <div class="button-group">
-                
-                <button @click="setLength()">Изменить длину ленты</button>
-                <button @click="setCarret()">Установить каретку</button>
-                <button @click="setAlphabet()">Изменить алфавит</button>
-                    
-                <button @click="line.scrollToCurrent()">Выбрать каретку</button>
-                <button @click="reset()" :style= "[current_stage < 0 ? 'color: red' : '']">Сбросить</button>
-
-            </div>
-
+                <div class="button-group">
+                    <button @click="setLength()">Изменить длину ленты</button>
+                    <button @click="setCarret()">Установить каретку</button>
+                    <button @click="setAlphabet()">Управлять алфавитом</button>
+                    <button @click="line.scrollToCurrent()">Выбрать каретку</button>
+                    <button @click="clearEverything()">Очистить всё</button>
+                </div>
+            </section>
 
         </div>
 
         <!-- Конец меню управления -->
     </div>
 
+<section class="rules-editor" aria-label="Правила машины Тьюринга">
+    <div class="rules-view-toggle" role="group" aria-label="Вид правил">
+        <button
+            type="button"
+            :aria-pressed="rules_view === 'text'"
+            @click="showTextRules()"
+        >ТЕКСТ</button>
+        <button
+            type="button"
+            :aria-pressed="rules_view === 'table'"
+            @click="showRuleTable()"
+        >ТАБЛИЦА</button>
+    </div>
 
-<div role="region" aria-labelledby="caption" tabindex="0" class="table-rules">
-  <table>
-    <caption id="caption" @click="console.log(rules)">Правила
-    </caption>
-    <thead>
-      <tr>
-        <th style="height: 100%;"></th>
-        <th v-for="index in stage_amount">
-            Q{{index}}
-            <a @click.prevent="removeStage(index-1)" v-if="index > 1" class="stage-delete"><CloseIcon/></a>
-        
-        </th>
-        <th class="">
-            <button class="add-stage-button" @click.prevent="addStage()">Добавить состояние</button>
-        </th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr v-for="(value, _key) in rules">
-        
-        <th>{{_key}}</th>
-        <td NOWRAP v-for="rule in value" :class="{'selected-rule': rule==current_rule, 'last-rule': rule == last_rule}"><Rule :allowed_chars="alphabet" :rule="rule" :stages="stage_amount"></Rule></td>
-        <td></td>
-     </tr>
+    <div v-if="rules_view === 'text'" class="text-rules" aria-labelledby="text-rules-heading">
+        <h2 id="text-rules-heading">Правила текстом</h2>
+        <p>Один переход на строку: <code>Q1 _ Q2 b</code> (без движения) или добавьте направление, например <code>Q1 _ Q2 b R</code>. Можно сгруппировать переходы после заголовка <code>Q1:</code>. Направления: L — влево, S — без движения, R — вправо. Для пустого символа используйте _ или ␣; для остановки — СТОП. Текст после # — комментарий.</p>
+        <textarea v-model="text_rules" aria-label="Правила машины Тьюринга в текстовом виде" spellcheck="false"></textarea>
+        <p v-if="text_rules_error" class="text-rules-error" role="alert">{{text_rules_error}}</p>
+    </div>
 
-    </tbody>
-  </table>
-</div>
+    <div v-else class="table-view">
+        <label class="table-description-label" for="table-description">Описание</label>
+        <textarea
+            id="table-description"
+            v-model="table_description"
+            class="table-description"
+            rows="2"
+            aria-label="Описание машины Тьюринга"
+            placeholder="Добавьте описание или заметку"
+        ></textarea>
+        <div class="table-toolbar">
+            <button type="button" class="mobile-table-navigation" aria-label="Предыдущее состояние" @click="scrollRulesTable(-1)">←</button>
+            <button type="button" class="toolbar-add-stage" @click.prevent="addStage()">Добавить состояние</button>
+            <button type="button" class="mobile-table-navigation" aria-label="Следующее состояние" @click="scrollRulesTable(1)">→</button>
+        </div>
+        <p class="mobile-table-hint">Проведите по таблице влево или вправо, чтобы перейти к другим состояниям.</p>
+        <div ref="rules_table" role="region" aria-labelledby="caption" tabindex="0" class="table-rules">
+        <table>
+            <caption id="caption">Правила</caption>
+            <thead>
+                <tr>
+                    <th style="height: 100%;"></th>
+                    <th v-for="index in stage_amount" :key="index">
+                        Q{{index}}
+                        <a @click.prevent="removeStage(index-1)" v-if="index > 1" class="stage-delete"><CloseIcon/></a>
+                    </th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr v-for="(value, char) in rules" :key="char">
+                    <th>
+                        {{symbolToText(char)}}
+                        <button
+                            v-if="char !== empty_char"
+                            type="button"
+                            class="remove-alphabet-button"
+                            :aria-label="`Удалить символ ${symbolToText(char)} из алфавита`"
+                            @click="removeAlphabetCharacter(char)"
+                        >×</button>
+                    </th>
+                    <td
+                        v-for="(rule, stage) in value"
+                        :key="stage"
+                        :class="{'selected-rule': isSelectedRule(char, stage)}"
+                    >
+                        <button
+                            v-if="!rule"
+                            type="button"
+                            class="empty-rule"
+                            @click="activateRule(char, stage)"
+                        >ПУСТО</button>
+                        <div v-else class="rule-cell">
+                            <Rule :allowed_chars="alphabet" :rule="rule" :stages="stage_amount"></Rule>
+                            <button
+                                type="button"
+                                class="clear-rule-button"
+                                :aria-label="`Очистить правило для ${symbolToText(char)}, Q${stage + 1}`"
+                                @click="clearRule(char, stage)"
+                            >×</button>
+                        </div>
+                    </td>
+                </tr>
+                <tr class="add-alphabet-row">
+                    <th>
+                        <input
+                            type="text"
+                            maxlength="2"
+                            placeholder="+"
+                            aria-label="Введите символ алфавита; он добавится автоматически"
+                            @input="addAlphabetCharacter($event)"
+                            @compositionend="addAlphabetCharacter($event)"
+                        >
+                    </th>
+                    <td :colspan="stage_amount"></td>
+                </tr>
+            </tbody>
+        </table>
+        </div>
+    </div>
+</section>
       
   
   </main>
@@ -561,11 +966,30 @@
         text-align: center;
     }
 
+    .button-group > button{
+        border: 1px solid var(--color-border);
+    }
+
+    .button-group > button:disabled{
+        cursor: not-allowed;
+        opacity: 0.55;
+    }
+
+    .button-group > button:disabled:hover{
+        background-color: transparent;
+        color: var(--color-text);
+    }
+
     .slider{
         flex: 2;
         border: 2px solid white;
         padding: 5px;
         min-width: 170px;
+    }
+
+    .slider > label{
+        display: block;
+        width: 100%;
     }
     
     .slider > div {
@@ -593,6 +1017,18 @@
         border: 2px solid white;
         padding: 10px;
         gap: 5px;
+    }
+
+    .head-menu > button{
+        flex: 0 1 120px;
+        height: 60px;
+        max-width: 120px;
+        text-align: center;
+    }
+
+    .head-menu > .carret-position{
+        flex: 0 1 auto;
+        max-width: none;
     }
 
     
@@ -628,13 +1064,6 @@
     }
     
     
-    .add-stage-button {
-        
-        height: 100%;
-        width: 100%;
-        
-    }
-
     .selected-rule{
         padding: 0;
         border: 4px solid orange;
@@ -642,11 +1071,6 @@
 
     }
 
-    .last-rule{
-        padding: 0;
-        border: 4px solid yellow;
-        box-sizing: border-box;
-    }
 
     .stage-delete{
         position: absolute;
@@ -663,6 +1087,21 @@
         &:hover{
             background-color: var(--color-background-mute);
         }
+    }
+
+    .remove-alphabet-button{
+        position: absolute;
+        top: 0;
+        right: 0;
+        width: 20px;
+        height: 20px;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        color: #ff7777;
+        font-size: 18px;
+        line-height: 1;
+        cursor: pointer;
     }
 
     a{
@@ -751,6 +1190,202 @@
     .table-rules{
         padding-bottom: 10px;
         margin-bottom: 70px;
+        scroll-behavior: smooth;
+        overscroll-behavior-x: contain;
+        -webkit-overflow-scrolling: touch;
+    }
+
+    .table-toolbar{
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 8px 0;
+    }
+
+    .table-description-label{
+        display: block;
+        margin-top: 8px;
+    }
+
+    .table-description{
+        display: block;
+        width: 100%;
+        min-height: 48px;
+        margin: 4px 0 8px;
+        padding: 8px;
+        resize: vertical;
+        font: inherit;
+    }
+
+    .toolbar-add-stage{
+        min-height: 42px;
+        flex: 1;
+        border: 1px solid var(--color-border);
+    }
+
+    .mobile-table-navigation,
+    .mobile-table-hint{
+        display: none;
+    }
+
+    .settings-toggle{
+        width: 100%;
+        min-height: 44px;
+        margin: 8px 0;
+        border: 1px solid var(--color-border);
+        background-color: var(--color-background-soft);
+    }
+
+    .settings-panel{
+        padding: 10px;
+        margin: 8px 0;
+        border: 1px solid var(--color-border);
+        border-radius: 4px;
+    }
+
+    .settings-options{
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-evenly;
+        gap: 12px;
+        margin-bottom: 8px;
+    }
+
+    .add-alphabet-row input{
+        width: 100%;
+        min-width: 42px;
+        height: 42px;
+        border: 1px dashed var(--color-border);
+        background: transparent;
+        color: var(--color-text);
+        text-align: center;
+        font-size: 20px;
+    }
+
+    @media (max-width: 600px){
+        .mobile-table-navigation{
+            display: block;
+            flex: 0 0 42px;
+            height: 42px;
+            border: 1px solid var(--color-border);
+            font-size: 22px;
+        }
+
+        .mobile-table-hint{
+            display: block;
+            margin: 4px 0 8px;
+            font-size: 13px;
+            opacity: 0.8;
+        }
+
+        .table-rules{
+            max-height: 72vh;
+            scroll-snap-type: x mandatory;
+            scroll-padding-inline-start: 52px;
+        }
+
+        .table-rules table{
+            width: max-content;
+            table-layout: fixed;
+        }
+
+        .table-rules table thead th:first-child,
+        .table-rules table tbody th{
+            width: 52px;
+            min-width: 52px;
+            max-width: 52px;
+            padding: 3px;
+        }
+
+        .table-rules table thead th:not(:first-child),
+        .table-rules table tbody td{
+            width: calc(96vw - 52px);
+            min-width: calc(96vw - 52px);
+            max-width: calc(96vw - 52px);
+            scroll-snap-align: start;
+        }
+
+        .rule-cell{
+            gap: 4px;
+        }
+
+        .clear-rule-button{
+            width: 36px;
+            min-width: 36px;
+            height: 42px;
+            font-size: 24px;
+        }
+    }
+
+    .rules-view-toggle{
+        display: flex;
+        gap: 8px;
+        margin: 14px 0 8px;
+    }
+
+    .rules-view-toggle button{
+        min-height: 42px;
+        min-width: 120px;
+        padding: 8px 14px;
+        border: 1px solid var(--color-border);
+    }
+
+    .rules-view-toggle button[aria-pressed="true"]{
+        background-color: orange;
+        color: black;
+    }
+
+    .text-rules{
+        display: grid;
+        gap: 8px;
+        margin: 8px 0 14px;
+    }
+
+    .text-rules h2{
+        font-size: 1.2rem;
+        font-weight: 600;
+    }
+
+    .text-rules textarea{
+        min-height: 180px;
+        width: 100%;
+        resize: vertical;
+        padding: 10px;
+        font: 15px/1.5 monospace;
+    }
+
+    .text-rules-error{
+        color: #ff7777;
+    }
+
+    .empty-rule{
+        min-height: 42px;
+        min-width: 90px;
+        border: 1px dashed var(--color-border);
+        color: var(--color-text);
+    }
+
+    .rule-cell{
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: 2px;
+    }
+
+    .clear-rule-button{
+        min-width: 24px;
+        width: 24px;
+        height: 30px;
+        color: #ff7777;
+    }
+
+    .table-rules table,
+    .table-rules table td,
+    .table-rules table th,
+    .table-rules table thead th,
+    .table-rules table tbody th{
+        background-color: #2f2f2f;
     }
 
     .checkline{

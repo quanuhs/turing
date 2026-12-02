@@ -8,7 +8,7 @@ export default defineConfig({
   server: {
     host: true
   },
-  base: '/turing/',
+  base: process.env.GITHUB_PAGES === 'true' ? '/turing/' : '/',
   plugins: [vue()],
   resolve: {
     alias: {
