@@ -699,7 +699,7 @@
                 readChar,
                 writeChar,
                 move: normalizedMove === "L" ? -1 : normalizedMove === "R" ? 1 : 0,
-                nextStage: nextStage - 1
+                nextStage: nextStage < 0 ? -1 : nextStage - 1
             })
         }
 
