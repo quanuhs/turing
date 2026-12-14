@@ -87,7 +87,10 @@
     var follow_current = ref(true)
     var steps_speed = ref(1)
     var auto_step = ref(false)
+    var fast_calculation = ref(false)
+    var fast_status = ref("")
     var show_settings = ref(false)
+    let calculation_worker = null
 
     var alphabet_input = ref("")
     const dragged_alphabet_row = ref(null)
@@ -394,6 +397,9 @@
 
     async function reset(){
 
+        stopFastCalculation()
+        fast_status.value = ""
+
         if (step_number > 0){
             chars.value = remember_chars
         }
@@ -548,6 +554,56 @@
             return
         }
         setTimeout(makeStep, 1000/steps_speed.value)
+    }
+
+    function stopFastCalculation() {
+        calculation_worker?.terminate()
+        calculation_worker = null
+        fast_calculation.value = false
+    }
+
+    function calculateFast() {
+        if (fast_calculation.value) {
+            stopFastCalculation()
+            fast_status.value = "Вычисление остановлено; промежуточный результат не сохранён."
+            return
+        }
+
+        if (current_stage.value < 0)
+            return
+
+        auto_step.value = false
+        fast_status.value = "Вычисление..."
+        if (step_number === 0)
+            remember_chars = JSON.parse(JSON.stringify(chars.value))
+        step_history.value = []
+        fast_calculation.value = true
+
+        calculation_worker = new Worker(new URL('./workers/calculate.js', import.meta.url), { type: 'module' })
+        calculation_worker.onmessage = ({ data }) => {
+            chars.value = data.chars
+            current_index.value = data.index
+            current_stage.value = data.stage
+            step_number += data.steps
+            stopFastCalculation()
+            fast_status.value = data.reason === 'halted'
+                ? "Алгоритм завершён."
+                : "Нет правила для текущего символа."
+        }
+        calculation_worker.onerror = (error) => {
+            console.error('Ошибка быстрого вычисления.', error)
+            stopFastCalculation()
+            fast_status.value = "Ошибка быстрого вычисления."
+        }
+        calculation_worker.postMessage({
+            chars: [...chars.value],
+            index: current_index.value,
+            stage: current_stage.value,
+            rules: Object.fromEntries(Object.entries(rules.value).map(([char, charRules]) => [
+                char,
+                charRules.map(rule => rule ? { char: rule.char, move: rule.move, stage: rule.stage } : null)
+            ]))
+        })
     }
 
 
@@ -813,6 +869,8 @@
         if (!window.confirm("Вы точно хотите очистить всё?"))
             return
 
+        stopFastCalculation()
+        fast_status.value = ""
         auto_step.value = false
         step_number = 0
         step_history.value = []
@@ -932,6 +990,7 @@
                 <button type="button" class="carret-position" @click="line.scrollToCurrent()">Позиция каретки: {{current_index}}</button>
                 <label>Текущее состояние: <span :style="current_stage < 0 ? 'color: red' : 'color: orange'">{{current_stage < 0 ? "Q0" : `Q${current_stage + 1}`}}</span></label>
                 <button @click="reset()" :style= "[current_stage < 0 ? 'color: red' : '']">Сбросить</button>
+                <span v-if="fast_status" role="status">{{fast_status}}</span>
         </div>
     
         <div class="">
@@ -939,10 +998,12 @@
             <div class="button-group">
 
                 
-                <button :disabled="current_stage < 0" @click="step()">Шаг</button>
-                <button type="button" :disabled="step_history.length === 0" @click="stepBack()">Шаг назад</button>
-                <button v-if="auto_step" :disabled="current_stage < 0" @click="auto_step = false;">Остановить шаг</button>
-                <button v-else :disabled="current_stage < 0" @click="auto_step = true; makeStep();">Автоматический шаг</button>
+                <button :disabled="current_stage < 0 || fast_calculation" @click="step()">Шаг</button>
+                <button type="button" :disabled="step_history.length === 0 || fast_calculation" @click="stepBack()">Шаг назад</button>
+                <button v-if="auto_step" :disabled="current_stage < 0 || fast_calculation" @click="auto_step = false;">Остановить шаг</button>
+                <button v-else :disabled="current_stage < 0 || fast_calculation" @click="auto_step = true; makeStep();">Автоматический шаг</button>
+                <button type="button" :disabled="current_stage < 0 && !fast_calculation" @click="calculateFast()">{{ fast_calculation ? "Остановить вычисление" : "Вычислить быстро" }}</button>
+                <button type="button" :aria-pressed="follow_current" @click="follow_current = !follow_current">Следить за кареткой: {{ follow_current ? "ВКЛ" : "ВЫКЛ" }}</button>
             </div>
 
             <button
@@ -957,10 +1018,6 @@
                     <div class="checkline">
                         <label for="ask_remove">Подтверждать удаление состояния</label>
                         <input type="checkbox" id="ask_remove" v-model="ask_before_delete">
-                    </div>
-                    <div class="checkline">
-                        <label for="follow_current">Следить за кареткой</label>
-                        <input type="checkbox" id="follow_current" v-model="follow_current">
                     </div>
                     <div class="slider">
                         <label for="steps_speed">Скорость автоматического шага</label>
