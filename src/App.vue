@@ -76,10 +76,20 @@
 
     
     
-    var step_number = 0
+    const step_number = ref(0)
     const step_history = ref([])
     var current_stage = ref(0)
     const line = ref(null)
+    const estimated_steps = ref(null)
+    const estimate_complete = ref(false)
+    const navigation_busy = ref(false)
+    let simulation_origin = null
+    let navigation_worker = null
+    let navigation_timeout = null
+    let estimate_progress = 0
+    const step_history_limit = 20
+    const step_batch_size = 20
+    const estimate_timeout_ms = 10000
 
 
     
@@ -398,17 +408,21 @@
     async function reset(){
 
         stopFastCalculation()
+        stopNavigation()
         fast_status.value = ""
 
-        if (step_number > 0){
+        if (step_number.value > 0){
             chars.value = remember_chars
         }
         
-        step_number = 0
+        step_number.value = 0
         current_index.value = pointer_index.value
         current_stage.value = 0
         auto_step.value = false
         step_history.value = []
+        simulation_origin = null
+        estimated_steps.value = null
+        estimate_complete.value = false
     
     }
 
@@ -562,6 +576,157 @@
         fast_calculation.value = false
     }
 
+    function snapshotRules() {
+        return Object.fromEntries(Object.entries(rules.value).map(([char, charRules]) => [
+            char,
+            charRules.map(rule => rule ? { char: rule.char, move: rule.move, stage: rule.stage } : null)
+        ]))
+    }
+
+    function captureSimulationOrigin() {
+        const originChars = [...chars.value]
+        remember_chars = [...originChars]
+        simulation_origin = {
+            chars: originChars,
+            index: current_index.value,
+            stage: current_stage.value,
+            rules: snapshotRules()
+        }
+    }
+
+    function stopNavigation() {
+        clearTimeout(navigation_timeout)
+        navigation_timeout = null
+        navigation_worker?.terminate()
+        navigation_worker = null
+        navigation_busy.value = false
+    }
+
+    function runNavigation(mode, targetSteps = null) {
+        if (navigation_worker)
+            stopNavigation()
+        if (!simulation_origin)
+            captureSimulationOrigin()
+
+        navigation_busy.value = true
+        fast_status.value = mode === "estimate"
+            ? "Оцениваю количество шагов..."
+            : `Перехожу к шагу ${targetSteps}...`
+
+        const worker = new Worker(new URL('./workers/navigate.js', import.meta.url), { type: 'module' })
+        navigation_worker = worker
+        estimate_progress = 0
+
+        const finish = (data) => {
+            if (navigation_worker !== worker)
+                return
+
+            stopNavigation()
+            if (mode === "estimate") {
+                estimated_steps.value = data.steps
+                estimate_complete.value = data.reason !== "timeout"
+                fast_status.value = data.reason === "timeout"
+                    ? `Оценка остановлена через 10 секунд; выполнено не менее ${data.steps} шагов.`
+                    : `Оценено шагов: ${data.steps}.`
+                return
+            }
+
+            if (data.reason === "timeout") {
+                fast_status.value = "Переход остановлен: расчет занял больше 10 секунд."
+                return
+            }
+
+            chars.value = data.chars
+            current_index.value = data.index
+            current_stage.value = data.stage
+            step_number.value = data.steps
+            step_history.value = []
+            fast_status.value = data.reason === "target"
+                ? `Показан шаг ${data.steps}.`
+                : `Показан последний доступный шаг: ${data.steps}.`
+        }
+
+        worker.onmessage = ({ data }) => {
+            if (data.reason === "progress") {
+                estimate_progress = data.steps
+                return
+            }
+            finish(data)
+        }
+        worker.onerror = (error) => {
+            console.error("Ошибка перехода по шагам.", error)
+            if (navigation_worker === worker) {
+                stopNavigation()
+                fast_status.value = "Ошибка перехода по шагам."
+            }
+        }
+        navigation_timeout = setTimeout(() => {
+            if (navigation_worker !== worker)
+                return
+            worker.terminate()
+            navigation_worker = null
+            navigation_busy.value = false
+            fast_status.value = mode === "estimate"
+                ? `Оценка остановлена через 10 секунд; выполнено не менее ${estimate_progress} шагов.`
+                : "Переход остановлен: расчет занял больше 10 секунд."
+            if (mode === "estimate") {
+                estimated_steps.value = estimate_progress
+                estimate_complete.value = false
+            }
+        }, estimate_timeout_ms)
+        worker.postMessage({
+            mode,
+            targetSteps,
+            maxDuration: estimate_timeout_ms,
+            ...simulation_origin
+        })
+    }
+
+    function estimateSteps() {
+        if (fast_calculation.value || navigation_busy.value)
+            return
+        auto_step.value = false
+        estimated_steps.value = null
+        estimate_complete.value = false
+        runNavigation("estimate")
+    }
+
+    function seekToStep(target) {
+        const targetStep = Math.max(0, Math.floor(Number(target) || 0))
+        if (navigation_busy.value || fast_calculation.value)
+            return
+        auto_step.value = false
+        if (!simulation_origin)
+            captureSimulationOrigin()
+        if (targetStep === step_number.value)
+            return
+        runNavigation("seek", targetStep)
+    }
+
+    function moveByBatch(direction) {
+        if (navigation_busy.value || fast_calculation.value)
+            return
+
+        auto_step.value = false
+        if (direction > 0) {
+            for (let i = 0; i < step_batch_size && current_stage.value >= 0; i++) {
+                const previousStep = step_number.value
+                step()
+                if (step_number.value === previousStep)
+                    break
+            }
+            return
+        }
+
+        const stepsToMove = Math.min(step_batch_size, step_number.value)
+        if (step_history.value.length >= stepsToMove) {
+            for (let i = 0; i < stepsToMove; i++)
+                stepBack()
+        } else {
+            seekToStep(step_number.value - step_batch_size)
+        }
+    }
+
     function calculateFast() {
         if (fast_calculation.value) {
             stopFastCalculation()
@@ -569,13 +734,13 @@
             return
         }
 
-        if (current_stage.value < 0)
+        if (current_stage.value < 0 || navigation_busy.value)
             return
 
         auto_step.value = false
         fast_status.value = "Вычисление..."
-        if (step_number === 0)
-            remember_chars = JSON.parse(JSON.stringify(chars.value))
+        if (step_number.value === 0 && !simulation_origin)
+            captureSimulationOrigin()
         step_history.value = []
         fast_calculation.value = true
 
@@ -584,7 +749,7 @@
             chars.value = data.chars
             current_index.value = data.index
             current_stage.value = data.stage
-            step_number += data.steps
+            step_number.value += data.steps
             stopFastCalculation()
             fast_status.value = data.reason === 'halted'
                 ? "Алгоритм завершён."
@@ -599,10 +764,7 @@
             chars: [...chars.value],
             index: current_index.value,
             stage: current_stage.value,
-            rules: Object.fromEntries(Object.entries(rules.value).map(([char, charRules]) => [
-                char,
-                charRules.map(rule => rule ? { char: rule.char, move: rule.move, stage: rule.stage } : null)
-            ]))
+            rules: snapshotRules()
         })
     }
 
@@ -870,10 +1032,14 @@
             return
 
         stopFastCalculation()
+        stopNavigation()
         fast_status.value = ""
         auto_step.value = false
-        step_number = 0
+        step_number.value = 0
         step_history.value = []
+        simulation_origin = null
+        estimated_steps.value = null
+        estimate_complete.value = false
         chars.value = Array.from({ length: length.value }, () => null)
         remember_chars = JSON.parse(JSON.stringify(chars.value))
         pointer_index.value = Math.floor(length.value / 2)
@@ -924,9 +1090,11 @@
     
     async function step() {
         
-        if (step_number == 0) {
-            remember_chars = JSON.parse(JSON.stringify(chars.value));
-        }
+        if (navigation_busy.value || fast_calculation.value || current_stage.value < 0)
+            return
+
+        if (step_number.value === 0 && !simulation_origin)
+            captureSimulationOrigin()
 
         let char = chars.value[current_index.value]
     
@@ -945,8 +1113,10 @@
             chars: [...chars.value],
             index: current_index.value,
             stage: current_stage.value,
-            step_number
+            step_number: step_number.value
         })
+        if (step_history.value.length > step_history_limit)
+            step_history.value.shift()
         
         chars.value[current_index.value] = rule.char
         current_index.value += rule.move
@@ -954,7 +1124,7 @@
         current_stage.value = rule.stage
 
     
-        step_number += 1
+        step_number.value += 1
 
         
         
@@ -963,15 +1133,21 @@
     }
 
     function stepBack() {
-        const previous = step_history.value.pop()
-        if (!previous)
+        if (navigation_busy.value || fast_calculation.value)
             return
+
+        const previous = step_history.value.pop()
+        if (!previous) {
+            if (step_number.value > 0)
+                seekToStep(step_number.value - 1)
+            return
+        }
 
         auto_step.value = false
         chars.value = previous.chars
         current_index.value = previous.index
         current_stage.value = previous.stage
-        step_number = previous.step_number
+        step_number.value = previous.step_number
     }
 
     
@@ -998,12 +1174,48 @@
             <div class="button-group">
 
                 
-                <button :disabled="current_stage < 0 || fast_calculation" @click="step()">Шаг</button>
-                <button type="button" :disabled="step_history.length === 0 || fast_calculation" @click="stepBack()">Шаг назад</button>
-                <button v-if="auto_step" :disabled="current_stage < 0 || fast_calculation" @click="auto_step = false;">Остановить шаг</button>
-                <button v-else :disabled="current_stage < 0 || fast_calculation" @click="auto_step = true; makeStep();">Автоматический шаг</button>
-                <button type="button" :disabled="current_stage < 0 && !fast_calculation" @click="calculateFast()">{{ fast_calculation ? "Остановить вычисление" : "Вычислить быстро" }}</button>
+                <button :disabled="current_stage < 0 || fast_calculation || navigation_busy" @click="step()">Шаг</button>
+                <button type="button" :disabled="step_number <= 0 || fast_calculation || navigation_busy" @click="stepBack()">Шаг назад</button>
+                <button v-if="auto_step" :disabled="current_stage < 0 || fast_calculation || navigation_busy" @click="auto_step = false;">Остановить шаг</button>
+                <button v-else :disabled="current_stage < 0 || fast_calculation || navigation_busy" @click="auto_step = true; makeStep();">Автоматический шаг</button>
+                <button type="button" :disabled="navigation_busy || current_stage < 0 && !fast_calculation" @click="calculateFast()">{{ fast_calculation ? "Остановить вычисление" : "Вычислить быстро" }}</button>
                 <button type="button" :aria-pressed="follow_current" @click="follow_current = !follow_current">Следить за кареткой: {{ follow_current ? "ВКЛ" : "ВЫКЛ" }}</button>
+            </div>
+
+            <div class="step-navigation" aria-label="Просмотр шагов">
+                <div class="button-group">
+                    <button
+                        type="button"
+                        :disabled="step_number <= 0 || navigation_busy || fast_calculation"
+                        @click="moveByBatch(-1)"
+                    >−{{step_batch_size}} шагов</button>
+                    <button
+                        type="button"
+                        :disabled="navigation_busy || fast_calculation || estimate_complete && step_number >= estimated_steps"
+                        @click="moveByBatch(1)"
+                    >+{{step_batch_size}} шагов</button>
+                    <button
+                        type="button"
+                        :disabled="navigation_busy || fast_calculation"
+                        @click="estimateSteps()"
+                    >Оценить шаги</button>
+                </div>
+                <label class="step-slider-label" for="step-slider">
+                    Шаг {{step_number}}
+                    <template v-if="estimated_steps !== null">
+                        / {{estimate_complete ? "" : "≥ "}}{{estimated_steps}}
+                    </template>
+                </label>
+                <input
+                    id="step-slider"
+                    class="step-slider"
+                    type="range"
+                    min="0"
+                    :max="Math.max(estimated_steps ?? 0, step_number)"
+                    :value="step_number"
+                    :disabled="estimated_steps === null || navigation_busy || fast_calculation"
+                    @change="seekToStep($event.target.value)"
+                >
             </div>
 
             <button
@@ -1191,6 +1403,27 @@
     .button-group > button:disabled:hover{
         background-color: transparent;
         color: var(--color-text);
+    }
+
+    .step-navigation{
+        border: 2px solid white;
+        margin: 5px 0;
+        padding: 5px;
+    }
+
+    .step-navigation .button-group{
+        margin: 0;
+    }
+
+    .step-slider-label{
+        display: block;
+        margin-top: 5px;
+        text-align: center;
+    }
+
+    .step-slider{
+        display: block;
+        width: 100%;
     }
 
     .slider{
